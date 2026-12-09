@@ -1,0 +1,9 @@
+ExitOnError 1
+device R7FS7G27H
+si SWD
+speed 4000
+connect
+loadfile examples/bin/hello.elf
+r
+g
+exit

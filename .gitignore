@@ -1,0 +1,14 @@
+s7g2_hal/obj/
+s7g2_hal/lib/
+s7g2_hal/alire/
+s7g2_hal/config/
+examples/obj/
+examples/bin/
+examples/alire/
+examples/config/
+build-logs/
+*.ali
+*.o
+*.elf
+*.bin
+*.map

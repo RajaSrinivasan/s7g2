@@ -1,0 +1,5 @@
+s7g2_svd-bus.ads is generated from svd/R7FS7G27H.svd but is not on the
+project source path. The external bus controller has registers whose
+offsets are not a multiple of the register alignment. GNAT rejects the
+Volatile_Full_Access component clauses for those fields. The SVD still
+contains the BUS peripheral.
