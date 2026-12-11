@@ -172,20 +172,20 @@ Path 2 is a good complement, not a first step. It ties you to e2 studio, a speci
 
 ## Phased roadmap
 
-Recorded status as of 27 Nov 2026, America/New_York. Items are not user-ticked; they will be updated as work lands in the repo.
+Recorded status as of 9 Dec 2026. Phase 0 and the GPIO/UART part of Phase 1 are in the tree and build in CI. They have not been run on a board. Details, pin sources, option-byte values, and the macOS flash steps are in [README.md](README.md).
 
-- [ ] **Phase 0 — Repo scaffold and blinky.** Alire workspace, SVD from the SSP pack, `svd2ada`, `startup-gen` plus OFS hole, SK-S7G2 LED on P600, J-Link flash
-- [ ] **Phase 1 — Clock, UART, and HAL.** CGC / PLL to 240 MHz, SCI3 UART on P706 / P707, `HAL.GPIO` / `HAL.UART` / `HAL.Time`, `Text_IO` over UART instead of semihosting
+- [x] **Phase 0 — Repo scaffold and blinky.** Alire crates `s7g2_hal` and `s7g2_examples`, SVD converted from the SSP 2.6.1 `R7FS7G27H.sfrx` (SSP 2.7.0 needs a Renesas login; no public S7G2.svd), `svd2ada`, `startup-gen` 26.0.0 plus the `0x400`..`0x4FF` hole, SK-S7G2 LEDs on P600/P601/P602, J-Link script. Image checks (vector table, entry, OFS0/OFS1) run in CI. Hardware boot is not confirmed.
+- [x] **Phase 1 — Clock, UART, and HAL (partial).** MOCO brought to 8 MHz (dividers /1). `Use_PLL_From_24_MHz_MOSC` implements the SSP SK-S7G2 24 MHz → 240 MHz tree and is not called by the examples. SCI3 on P706/P707, `HAL.GPIO` / `HAL.UART`. No `HAL.Time` and no `Text_IO` yet; the hello example polls the SCI.
 - [ ] **Phase 2 — Tasking and more peripherals.** Custom bb-runtimes embedded or light-tasking BSP, SysTick, ICU helpers, I2C / SPI / ADC
 - [ ] **Optional — Path 2 hybrid.** Only if LCD / GUIX, USB, Ethernet, or `r_sce` are required; stand-alone Ada lib linked into an SSP / ThreadX project
 
 ## Open questions
 
-1. Which kit is on the desk: SK-S7G2, DK-S7G2, or PE-HMI1? LED, UART, and LCD wiring differ; the examples above use SK-S7G2 pinout.
-2. What host OS will you use to flash and debug? J-Link and OpenOCD work on Linux, macOS, and Windows. e2 studio (needed for Path 2 and for conveniently extracting the SVD) is primarily a Windows workflow.
-3. Do you need LCD / GUIX, USB, Ethernet, or SCE crypto in the first applications, or is GPIO plus UART plus later I2C / SPI enough? That decides whether Path 2 is ever required.
-4. Confirm the kit's main MOSC crystal (12 MHz vs 24 MHz is common on Synergy boards; USB HS wants 20 or 24 MHz). The SK-S7G2 User's Manual does not state it.
-5. Do you already have SSP 2.7.0 installed? That is the most straightforward source of the S7G2 SVD.
+1. Which kit is on the desk: SK-S7G2, DK-S7G2, or PE-HMI1? The examples target SK-S7G2 (P600–P602, SCI3 on P706/P707).
+2. Host OS for flash and debug is macOS, via the onboard J-Link OB. Steps are in the README. e2 studio is still the Path 2 route and is primarily a Windows workflow.
+3. Do you need LCD / GUIX, USB, Ethernet, or SCE crypto in the first applications, or is GPIO plus UART plus later I2C / SPI enough? That decides whether Path 2 is ever required. This milestone stops at GPIO and UART.
+4. The SK-S7G2 user's manual still does not state the main crystal. SSP 2.6.1 `bsp_clock_cfg.h` for this board sets `BSP_CFG_XTAL_HZ` to 24 MHz, and `Use_PLL_From_24_MHz_MOSC` uses that. Confirm on the schematic before enabling the PLL.
+5. SSP 2.7.0 is the current public installer and needs a Renesas login. The SVD in this repo was converted from the SSP 2.6.1 `R7FS7G27H.sfrx` (device file 1.2). Re-diff against a 2.7.0 SVD if one is extracted later.
 
 ## Sources
 

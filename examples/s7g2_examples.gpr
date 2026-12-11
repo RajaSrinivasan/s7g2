@@ -1,0 +1,26 @@
+with "../s7g2_hal/s7g2_hal.gpr";
+
+project S7G2_Examples is
+
+   for Languages use ("Ada", "ASM_CPP");
+   for Source_Dirs use ("src", "../s7g2_hal/startup");
+   for Object_Dir use "obj/" & external ("EXAMPLE", "blinky");
+   for Exec_Dir use "bin";
+   for Main use (external ("EXAMPLE", "blinky") & ".adb");
+   for Target use "arm-eabi";
+   for Runtime ("Ada") use "light-cortex-m4f";
+   for Create_Missing_Dirs use "True";
+
+   package Compiler is
+      for Switches ("Ada") use ("-g");
+   end Compiler;
+
+   package Linker is
+      for Switches ("Ada") use
+        ("-T", Project'Project_Dir & "/../s7g2_hal/linker/s7g2.ld",
+         "-Wl,-Map=" & Project'Project_Dir & "/bin/" &
+           external ("EXAMPLE", "blinky") & ".map",
+         "-Wl,--print-memory-usage");
+   end Linker;
+
+end S7G2_Examples;

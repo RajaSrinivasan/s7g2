@@ -1,0 +1,33 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  alire:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Alire
+        run: |
+          curl -fsSL -o /tmp/alr.zip \
+            https://github.com/alire-project/alire/releases/download/v2.1.1/alr-2.1.1-bin-x86_64-linux.zip
+          mkdir -p "$HOME/opt/alire"
+          unzip -o /tmp/alr.zip -d "$HOME/opt/alire"
+          echo "$HOME/opt/alire/bin" >> "$GITHUB_PATH"
+
+      - name: Build examples and inspect images
+        run: ./scripts/ci_build.sh
+
+      - name: Upload build outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s7g2-build
+          retention-days: 30
+          if-no-files-found: warn
+          path: |
+            examples/bin/**
+            build-logs/**

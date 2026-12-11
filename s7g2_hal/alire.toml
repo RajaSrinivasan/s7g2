@@ -1,0 +1,7 @@
+name = "s7g2_hal"
+description = "Renesas S7G2 register bindings, startup, and a small GPIO/SCI HAL"
+version = "0.1.0"
+licenses = "BSD-3-Clause"
+
+[[depends-on]]
+gnat_arm_elf = "^16.1.0"

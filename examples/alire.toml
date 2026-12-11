@@ -1,0 +1,10 @@
+name = "s7g2_examples"
+description = "SK-S7G2 blink and SCI3 hello examples"
+version = "0.1.0"
+
+[[depends-on]]
+gnat_arm_elf = "^16.1.0"
+s7g2_hal = "*"
+
+[[pins]]
+s7g2_hal = { path = "../s7g2_hal" }
