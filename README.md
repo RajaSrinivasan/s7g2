@@ -2,7 +2,7 @@
 
 Pure Ada bare-metal for the Renesas Synergy **SK-S7G2** (R7FS7G27H3A01CFC, Cortex-M4F). Alire, `gnat_arm_elf` 16.1.0, the `light-cortex-m4f` runtime, `startup-gen`, and `svd2ada`. No C, no SSP, no ThreadX.
 
-The strategy and the later phases are in [PLAN.md](PLAN.md). This file is the current tree: what builds, what was checked in the image, and how to flash it.
+The strategy and the later phases are in [PLAN.md](PLAN.md). The plan for moving the stm32disco projects to the SK-S7G2 is in [STM32DISCO_MIGRATION_PLAN.md](STM32DISCO_MIGRATION_PLAN.md). This file is the current tree: what builds, what was checked in the image, and how to flash it.
 
 ## Status
 
