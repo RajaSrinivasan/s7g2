@@ -24,7 +24,7 @@ This plan builds on [PLAN.md](PLAN.md) (getting Ada onto the S7G2) and [STM32DIS
 ## Summary
 
 - **Board:** Renesas Synergy SK-S7G2, S7G2 in a 176-pin LQFP, Cortex-M4F at up to 240 MHz, 4 MB code flash, 64 KB data flash, 640 KB SRAM.
-- **RTOS:** Eclipse ThreadX, built from its GitHub sources with the GNU Arm toolchain, with thin Ada bindings. Ada itself runs on the existing `light-cortex-m4f` runtime, which has no Ada tasking, so ThreadX is the only scheduler. Zephyr is not feasible for this board today: Zephyr has no Synergy or S7G2 support.
+- **RTOS:** Eclipse ThreadX is the decided RTOS, built from its GitHub sources with the GNU Arm toolchain. The primary application logic is in Ada; C is limited to ThreadX itself and minimal glue. The runtime develops in three stages: thin bindings, a thick Ada binding, then Ada tasking and protected objects on ThreadX. ThreadX remains the only scheduler. Zephyr is not feasible for this board today: Zephyr has no Synergy or S7G2 support.
 - **Peripherals:** every peripheral the stm32disco projects use has an S7G2 equivalent. The S7G2 CRC calculator is used in its own natural mode; matching the STM32 CRC is not a goal.
 - **Book:** one chapter per project, parity with the stm32disco book first. NetX Duo (Ethernet) and GUIX (LCD and touch) come only after that, as long-term work.
 
@@ -32,7 +32,7 @@ This plan builds on [PLAN.md](PLAN.md) (getting Ada onto the S7G2) and [STM32DIS
 
 | Earlier statement | This plan |
 | --- | --- |
-| Migration plan: tasking comes from a custom bb-runtimes BSP (light-tasking or embedded, Jorvik). | Tasking comes from ThreadX through thin Ada bindings. No custom Ada runtime is written. The bb-runtimes BSP stays a fallback only. |
+| Migration plan: tasking comes from a custom bb-runtimes BSP (light-tasking or embedded, Jorvik). | Final tasking is also Ada tasking under Jorvik, but generated with a custom runtime whose lower layer uses ThreadX instead of the bare-board `System.BB` scheduler. ThreadX thin and thick bindings come first. |
 | Migration plan and PLAN.md: IWDT for the optional hardware reset in 13_watchdog. | Use the **WDT**. On the S7G2 the IWDT has no register-start mode; it only starts automatically after reset, from the option bytes. The WDT has a register-start mode, so it can be started late, the way 13_watchdog starts the STM32 IWDG only as its final reset step. |
 | Migration plan: "S7G2 CRC unit, or a software CRC if results must match the host tools". | Use the S7G2 CRC calculator in its natural mode. Cross-board CRC compatibility is not required. |
 | Migration plan: 14_audio on the DAC12 output or an external I2S DAC. | Unchanged in direction; the onboard output is the mono DAC12 on DA0 (P014), jack J16. |
@@ -98,24 +98,96 @@ The CRC unit is one shared resource. As on the STM32, the warning to serialize a
 
 ### Interrupts
 
-Peripheral interrupts are events that the ICU routes to NVIC inputs. ThreadX owns the vector table entries for SysTick, PendSV and SVCall, and its Cortex-M4 port expects interrupt handlers to follow its entry and exit convention. See [Risks](#risks-and-open-questions).
+Peripheral interrupts are events that the ICU routes to NVIC inputs. ThreadX owns the vector table entries for SysTick, PendSV and SVCall. Cortex-M saves interrupt context in hardware; S7G2 handlers are written in Ada and follow the ThreadX Cortex-M interrupt rules. See [RTOS choice](#rtos-choice).
 
 ## RTOS choice
 
-### Recommendation: Eclipse ThreadX with thin Ada bindings
+### Decision: Eclipse ThreadX, with primary logic in Ada
+
+ThreadX is the decided RTOS. The primary application logic must be written in Ada, and so are the toolkit and the new runtime support. C is limited to ThreadX itself (and later NetX Duo and GUIX) and the minimal glue needed to use it: access to C structures or macros, startup hooks, and layout checks. The existing startup assembly and ThreadX's own port assembly remain where they are.
 
 ThreadX is MIT licensed and is the RTOS inside the Renesas Synergy Software Package, so it is the RTOS Renesas ships for this MCU. The Eclipse ThreadX repository has a Cortex-M4 port for the GNU toolchain (`ports/cortex_m4/gnu`), a shell build script, and CMake support for `arm-none-eabi`. It can be built on Linux or macOS with `arm-eabi-gcc` from Alire's `gnat_arm_elf`, driven by gprbuild, with no e2 studio. That fits the earlier preference for a Linux-hosted flow, since e2 studio is Windows-only, and Raja's Mac.
 
-**How Ada runs on it**
+**Startup, common to all stages**
 
-- Ada uses the `light-cortex-m4f` runtime already used by this repo. It has no Ada tasks, protected objects, `delay`, `Ada.Real_Time` or `Ada.Interrupts`, so there is no second scheduler.
-- A new package set, `threadx` (thin bindings) binds the ThreadX C API: threads, message queues, semaphores, mutexes, event flags, application timers, and time (`tx_time_get`). Control blocks are declared in Ada as records or byte arrays sized from the C headers, or allocated by a small C helper.
-- Startup stays the repo's `crt0.S` and vector table. ThreadX's low-level initialization sets up SysTick at 100 Hz and expects the symbol `__RAM_segment_used_end__`; the S7G2 linker script must provide it, or that line is adapted. ThreadX's own `cortexm4_crt0.S` and vector file are not used, because they would duplicate the S7G2 startup and option bytes.
-- Thread entry points are Ada procedures with `Convention => C`. Interrupt handlers are C or Ada handlers that call ThreadX services only through the ThreadX interrupt rules.
-- stm32disco tasks, protected objects and delays map onto ThreadX threads, mutexes or semaphores, and `tx_thread_sleep`. Timeouts use ThreadX ticks, with a small `toolkit.time` helper where stm32disco uses `Ada.Real_Time`.
-- Ada exceptions and controlled types stay unused, as in the current examples.
+Startup stays the repo's `crt0.S` and vector table. ThreadX's low-level initialization sets up SysTick at 100 Hz and expects the symbol `__RAM_segment_used_end__`; the S7G2 linker script must provide it, or that line is adapted. ThreadX's own `cortexm4_crt0.S` and vector file are not used, because they would duplicate the S7G2 startup and option bytes. ThreadX is the only scheduler in every stage. Thread entry points are Ada procedures with `Convention => C`.
 
-This is also the easiest design to explain in a book: the Ada code calls a small, named set of ThreadX services, and the reader can follow each call to the ThreadX documentation.
+### Staged path to Ada tasking on ThreadX
+
+| Stage | What is built | Runtime | Effort (estimate) |
+| --- | --- | --- | --- |
+| 1 | Thin ThreadX bindings | `light-cortex-m4f` | 1–2 weeks, including ThreadX bring-up |
+| 2 | Thick Ada binding with Ada-friendly types | `light-cortex-m4f`, and the stage 3 runtime later | 2–3 weeks |
+| 3 | Ada tasking and protected objects on ThreadX | Custom light-tasking (Jorvik) runtime; embedded variant if the chapters need it | 6–10 weeks, plus 1–2 weeks for any earlier chapters that are converted |
+
+These are rough estimates for one developer and should be revised after stage 1 runs on the board.
+
+**Stage 1: thin bindings on the light runtime (phase 2)**
+
+- A package `Threadx.Thin` binds the ThreadX C API: threads, message queues, semaphores, mutexes, event flags, application timers, and time (`tx_time_get`). Control blocks are declared in Ada as records or byte arrays sized from the C headers, or provided by a small C helper.
+- The existing `light-cortex-m4f` runtime has no Ada tasks, protected objects, `delay`, `Ada.Real_Time` or `Ada.Interrupts`. This first stage only proves that ThreadX starts, switches threads and handles interrupts on the S7G2. Later chapters do not call this layer directly.
+
+**Stage 2: thick Ada binding (phase 2a)**
+
+- A package set `Threadx` covers **threads, mutexes, semaphores, queues, event flags and timers**, plus elapsed time.
+- Use private limited types, Ada enumerations for status codes and wait results, a priority type in Ada order (higher is more urgent), `Duration` for timeouts, generic typed message queues, and generic packages for typed thread entries and timer callbacks. Use static storage for control blocks and stacks and explicit release operations, because `light-cortex-m4f` and light-tasking both have `No_Finalization`, which rules out relying on controlled types.
+- Separate the operations that an interrupt handler may call into a child package, and mark which services must not block.
+
+**Stage 3: Ada tasking and protected objects (phase 4a)**
+
+- Build a light-tasking, Jorvik-profile runtime for the S7G2. Ada tasks, protected objects and `delay` are compiled as usual, and the runtime primitives run on ThreadX.
+- The GNAT `light-tasking-stm32f4` runtime uses `pragma Profile (Jorvik)`. stm32disco builds with `embedded-stm32f4` (`Prj/common.gpr`), which is also Jorvik but allows exception propagation and finalization. Start with light-tasking, check which stm32disco projects need features outside it, and add an embedded variant on the same ThreadX layer before converting those projects.
+
+| Ada runtime need | ThreadX mechanism |
+| --- | --- |
+| Task creation, environment task, current task, termination | `tx_thread_create`, using the ThreadX thread that already runs the Ada main program for the environment task; `tx_thread_identify` and a per-thread link to the Ada task control block; task end through `tx_thread_terminate` and cleanup |
+| Priorities and ceiling locking | `tx_thread_priority_change`, which implements ceiling locking by raising the caller to the protected object's ceiling on entry and restoring it on exit; per-object mutexes (`tx_mutex_get` / `tx_mutex_put`) where the port keeps one mutex per protected object |
+| Protected entries, activation and termination waits | One ThreadX event-flags group per task: `Sleep` waits with `tx_event_flags_get` and `Wakeup` sets the flag with `tx_event_flags_set` |
+| Timed waits on protected entries | The same event-flags wait with a timeout computed from the deadline |
+| `delay`, `delay until`, `Ada.Real_Time` | `tx_time_get`, extended to a 64-bit count; absolute deadlines converted to ThreadX ticks; `tx_thread_sleep` or a timed event-flags wait, looping until the deadline is reached |
+| `Ada.Real_Time.Timing_Events` | ThreadX application timers (`tx_timer_create`, `tx_timer_activate`, `tx_timer_deactivate`), accounting for callbacks running in the ThreadX timer thread |
+| `Ada.Interrupts` and interrupt-attached protected procedures | S7G2 ICU and NVIC handlers that dispatch to the attached Ada protected procedure |
+
+### How bb-runtimes structures the tasking runtime
+
+[bb-runtimes](https://github.com/AdaCore/bb-runtimes/blob/854b50ec30e7abb1874e56e0a1c5b32b76d40137/README.md) generates runtime source trees from GCC and GNAT sources together with its board support. In [`support/rts_sources/sources.py`](https://github.com/AdaCore/bb-runtimes/blob/854b50ec30e7abb1874e56e0a1c5b32b76d40137/support/rts_sources/sources.py#L2023-L2140), `gnarl/common` selects the bare-board `hie/` units: `s-taprop__bb.adb`, the `System.BB` units, and the bare-board interrupt and clock packages. The same file selects a different OS-specific `s-taprop` implementation for Linux, LynxOS, VxWorks and QNX ([lines 2089–2167](https://github.com/AdaCore/bb-runtimes/blob/854b50ec30e7abb1874e56e0a1c5b32b76d40137/support/rts_sources/sources.py#L2089-L2167)). Those OS ports are the closest precedent for ThreadX: replace the primitives underneath GNARL and keep the compiler-facing units. [`arm/cortexm.py`](https://github.com/AdaCore/bb-runtimes/blob/854b50ec30e7abb1874e56e0a1c5b32b76d40137/arm/cortexm.py#L9-L82) adds the Cortex-M context switching, CPU primitives and board support.
+
+The unit-level behavior below was read from the light-tasking and embedded runtime sources installed with GNAT Arm ELF 16.1.0.
+
+| Current unit | Role today | ThreadX port |
+| --- | --- | --- |
+| `System.Task_Primitives.Operations` (`s-taprop`) | Interface from GNARL to the kernel: `Create_Task`, `Enter_Task`, `Self`, `Set_Priority`, `Sleep`, `Wakeup`, `Delay_Until`, `Monotonic_Clock` | Keep the specification, or use the OS-port variant `s-taprop__raven-cert.ads`. Write a ThreadX body, following `s-taprop__linux-light-tasking.adb` and `s-taprop__qnx-light-tasking.adb`. The current bare-board body calls `System.OS_Interface`. |
+| `System.OS_Interface` (`s-osinte`) | On bare boards, mostly renames `System.BB` operations | Replace with a small ThreadX interface, as the Linux and QNX ports do, or remove it from the port if the new `s-taprop` calls ThreadX bindings directly. |
+| `System.BB.Threads` (`s-bbthre`) and `System.BB.Threads.Queues` (`s-bbthqu`) | Bare-board executive: thread table, creation, sleep and wake, priority-ordered ready queues and alarms | Remove. ThreadX threads and its scheduler take over. |
+| `System.BB.Protection` (`s-bbprot`) | `Enter_Kernel` / `Leave_Kernel` mask and restore interrupts around kernel data, then decide whether to switch | Remove from the scheduler path. Short runtime-internal critical sections use a minimal ThreadX-compatible interrupt-masking helper shared with stage 2. |
+| `System.BB.CPU_Primitives` (`s-bbcppr`) and `s-bcpcst` | Initial stack frames and PendSV context switching | Remove. ThreadX owns PendSV, SVCall and context switching. |
+| `System.BB.Time` (`s-bbtime`), `System.BB.Timing_Events` (`s-bbtiev`) | Clock and timer queues on the board timer | Remove or replace. Use `tx_time_get` and ThreadX timers. `Ada.Real_Time` already reads the clock through `System.Task_Primitives.Operations.Monotonic_Clock`. |
+| `System.BB.Board_Support` (`s-bbbosu`), `System.BB.Interrupts` (`s-bbinte`), `System.Interrupts` (`s-interr`) | Board timer, interrupt dispatch and attachment | Replace bare-board timer ownership; write S7G2 ICU/NVIC interrupt support in Ada behind the `System.Interrupts` interface that the compiler calls. Keep `Ada.Interrupts`. |
+| `System.Tasking.Protected_Objects` (`s-taprob`), `.Entries` (`s-tpoben`), `.Operations` (`s-tpobop`) | Protected-object locking, entry queues and barrier servicing | Keep these first. On a single core, `Lock` raises `Program_Error` if the caller is above the ceiling, otherwise raises the caller to the ceiling with `Set_Priority`; `Unlock` restores the previous priority. Entry waiters block through `Sleep` and `Wakeup`. Add ThreadX mutexes underneath only if tests show they are needed. |
+| Other units that depend directly on `System.BB` | `Ada.Real_Time.Timing_Events` (`a-rttiev`), execution-time units (`a-exetim`, `a-extiin`, `s-bbexti`), `System.Multiprocessors` (`s-multip`), `System.Tasking.Protected_Objects.Multiprocessors` (`s-tpobmu`) | Rewire or replace each one; grep the generated runtime for remaining `System.BB` dependencies before linking. The S7G2 port is single-core. |
+
+The preferred cut is therefore at `s-taprop`. An alternative is to reimplement `System.BB.Threads`, `System.BB.Protection` and `System.BB.Time` on ThreadX while keeping `s-taprop__bb.adb`; that leaves more bare-board layers in place and is not preferred.
+
+The runtime can be generated with [`build_rts.py`](https://github.com/AdaCore/bb-runtimes/blob/854b50ec30e7abb1874e56e0a1c5b32b76d40137/README.md) and rebuilt with `ravenscar_build.gpr`, following the [Cortex-M porting guide](https://github.com/AdaCore/bb-runtimes/tree/854b50ec30e7abb1874e56e0a1c5b32b76d40137/doc/porting_runtime_for_cortex_m). Pin bb-runtimes and the GNAT version together.
+
+### Effort gates and risks of stage 3
+
+Split stage 3 into: (1) task creation, startup and clock, about 2 weeks; (2) protected objects, entries and timed waits, about 2–3 weeks; (3) interrupts and timing events, about 1–2 weeks; (4) board tests and any embedded-runtime additions, about 1–3 weeks. Runtime tests and their logs are saved as artifacts in CI.
+
+Exit test: on the SK-S7G2, tasks with different priorities preempt in the expected order; protected procedures and multiple entries, including timed entries, pass; `delay until` runs across a forced 32-bit tick wrap in a host or simulation test; nested ICU interrupts wake tasks; and 03_logger builds and runs from the stm32disco sources with only board-specific changes.
+
+| Risk | Detail and mitigation |
+| --- | --- |
+| Priority order and number of levels | ThreadX priority 0 is the highest; in Ada a higher number is more urgent. GNAT's Cortex-M `System` has `Priority` 0 .. 240 and `Interrupt_Priority` 241 .. 255. ThreadX defaults to 32 levels and allows 32 to 1024, in multiples of 32. Build ThreadX with `TX_MAX_PRIORITIES` = 288: map Ada priority `P` to ThreadX `287 - P`, keeping ThreadX 0 .. 31 for internal threads. The ThreadX timer thread defaults to priority 0. Do the conversion in one place and test it. Use one ThreadX configuration for all stages and for every file compiled against `tx_api.h`. |
+| Preemption-threshold | ThreadX can give a thread a preemption threshold above its own priority, so only more urgent threads can preempt it. `tx_thread_priority_change` resets the threshold to the new priority. For Ada tasks, always set the threshold equal to the priority and do not expose another threshold to application code; otherwise priority inversion and scheduling differences become hard to reason about. Disable time slicing (time slice 0) so equal-priority tasks follow FIFO order, as the GNAT ceiling lock assumes. |
+| Interrupts through the ICU | The ICU routes peripheral events through `IELSRn` to the NVIC. Ada handlers must service the peripheral and clear the ICU flag: negate the interrupt signal, read the peripheral and wait two peripheral clock cycles, then write 0 to `IR` (HW p.268). On Cortex-M, `_tx_thread_context_save` and `_tx_thread_context_restore` are marked as legacy and not to be called in new development; the hardware saves the context and both functions essentially return, except for profiling hooks. So new S7G2 handlers do not call them, unless a pinned ThreadX version documents otherwise. The [Cortex-M port notes](https://github.com/eclipse-threadx/threadx/blob/b2868c3d2849aab95d04cedcf8885d3f81798c86/ports/cortex_m4/gnu/readme_threadx.txt) describe vector setup and managed ISRs. Handlers only signal event flags or semaphores and leave longer work to tasks. Test nested interrupts and the ICU clearing sequence. |
+| Interrupt-level protected objects | GNAT's bare-board runtime masks interrupts when it enters the kernel and raises priorities for interrupt-priority protected objects by changing the CPU interrupt mask. ThreadX priority changes do not mask hardware interrupts. For interrupt-priority ceilings, mask the affected NVIC interrupts through BASEPRI or disable interrupts briefly, without enabling interrupts that an outer section had disabled, and coordinate with the PRIMASK usage of ThreadX. Avoid making a prioritised hardware interrupt call a blocking ThreadX service. |
+| Ceiling-protocol semantics | Ada's `Ceiling_Locking` raises the task to the declared ceiling immediately on entering a protected object and rejects a caller whose priority exceeds that ceiling with `Program_Error`. ThreadX mutexes offer optional **priority inheritance** only: the owner is raised only when a higher-priority thread waits. ThreadX has no per-mutex priority-ceiling option. Therefore emulate Ada ceilings explicitly with `tx_thread_priority_change`, checking the ceiling first. Use priority-inheritance mutexes for the general-purpose mutexes of stage 2. Test nested protected objects, ceiling violations, and interaction with any stage 2 mutex held by the same task. Changing priority must preserve any higher inherited priority and return the correct active priority from `Get_Priority`. |
+| Lost wakeups | GNARL lets a protected entry be served before the caller actually sleeps; an early wakeup must not be lost. Use per-task event flags, which remember a flag set before the wait, rather than `tx_thread_suspend` and `tx_thread_resume`. Test racing timeouts, wakeup before sleep, and wakeup from an ISR. |
+| Clock wrap and resolution | `tx_time_get` returns a 32-bit `ULONG` tick count. At 100 Hz it wraps after about 497 days; at 1 kHz after about 50 days. Extend it atomically to 64 bits and sample often enough, and never call `tx_time_set` after startup. The default 10 ms tick is too coarse for some peripherals; raise SysTick to 1 kHz or combine the ticks with a hardware counter, and round delays up so they never end early. |
+| Startup and elaboration | GNAT expects the runtime to initialize the environment task and start library-level tasks during elaboration. ThreadX starts application threads from `tx_application_define` and `tx_kernel_enter`. Arrange one ThreadX thread to run Ada elaboration and the main procedure, and make sure both layers initialize only once. |
+| Stacks, FPU and memory | Every Ada task becomes a ThreadX thread with its own stack. Account for control blocks, event flags, the timer thread and FPU context, and report them in `memuse`. Mixed floating-point and interrupt tests should confirm the FPU context survives switches. |
+| Runtime maintenance | GNARL internals change between GNAT releases. Pin the versions, keep changes small, retain the GNAT license notices, and rerun the tasking tests on each toolchain upgrade. |
 
 No Ada bindings or Ada runtime for ThreadX were found: none in the Alire index (stable-1.4.0), and no GitHub repository turned up in searches. The bindings are new code. Use an Alire crate if one appears.
 
@@ -124,12 +196,12 @@ No Ada bindings or Ada runtime for ThreadX were found: none in the Alire index (
 ### Fallback: Zephyr, not feasible for this board today
 
 - The Zephyr supported-boards list and the Zephyr source tree contain no S7G2 or Synergy board. Zephyr's Renesas support covers RA, RX, RZ, R-Car and SmartBond.
-- Ada on Zephyr exists: AdaCore describes building Ada and SPARK applications on Zephyr through a C shim, and Mark Hermeling published an experimental GNAT light-tasking runtime that runs Ada tasking on the Zephyr kernel (GitLab `close-hauled/light-tasking-zephyr`, tested on five boards in Renode and one Pico 2W). Both need a Zephyr board port first.
+- Ada on Zephyr exists: AdaCore describes building Ada and SPARK applications on Zephyr through a C shim, and Mark Hermeling published an experimental GNAT light-tasking runtime that runs Ada tasking on the Zephyr kernel (GitLab `close-hauled/light-tasking-zephyr`, tested on five boards in Renode and one Pico 2W). The latter is a useful reference for stage 3, but running the S7G2 applications on Zephyr still needs a Zephyr board port.
 - Using Zephyr here would mean writing and maintaining an S7G2 SoC and SK-S7G2 board port, plus the west/CMake build, before any stm32disco project could move. Zephyr becomes an option only if such a port appears upstream.
 
 ### Comparison: bare-metal GNAT runtime
 
-The repo already builds blinky and hello on `light-cortex-m4f`. That is enough for polling projects, but not for the tasking projects (logger, logs, CLI tasks, watchdog, audio feeder) without writing a scheduler. It remains the base runtime underneath ThreadX, and the fallback if ThreadX integration fails.
+The repo already builds blinky and hello on `light-cortex-m4f`. That is enough for polling projects, but not for the tasking projects (logger, logs, CLI tasks, watchdog, audio feeder) without writing a scheduler. The light runtime remains the base for stages 1 and 2. A native bare-board tasking runtime remains only a comparison; ThreadX is the chosen RTOS.
 
 ## Toolkit structure
 
@@ -140,7 +212,7 @@ Keep the stm32disco package specs where the interface is board-independent, and 
 | Portable core | hex, packets, messages, CLI parsing, stats, sensor drivers written against HAL interfaces | Copy from stm32disco 00_std and 00_toolkit; share later if Raja wants one crate |
 | HAL interfaces | `HAL.GPIO`, `HAL.UART`, `HAL.I2C`, `HAL.SPI`, `HAL.Time`, `HAL.Block_Drivers` | Ada_Drivers_Library; GPIO and UART already copied into `s7g2_hal` |
 | S7G2 drivers | GPIO/PFS, SCI, ICU, IIC, SPI, ADC12, AGT, GPT, RTC, CRC, data flash, WDT, DAC12, DMAC | New, in `s7g2_hal`, on the svd2ada bindings |
-| RTOS bindings | `threadx` threads, queues, semaphores, mutexes, timers, time | New |
+| RTOS bindings | Stage 1 `Threadx.Thin`; stage 2 `Threadx` threads, mutexes, semaphores, queues, event flags, timers and time; stage 3 Ada tasking runtime | New, in Ada |
 | Toolkit board layer | `toolkit.led`, `toolkit.button`, `toolkit.logs`, `toolkit.cli`, `toolkit.datalogs`, `serial_io`, `toolkit.crc`, `toolkit.rng`, `toolkit.adc`, `toolkit.timers`, `toolkit.rtclsi` (RTC), `toolkit.flash`, `toolkit.novram`, `toolkit.watchdog`, `toolkit.memmap` and memcrc | Same spec as stm32disco where possible, S7G2 body |
 
 `toolkit.rng` keeps its spec and uses a software generator, because the hardware TRNG sits inside SCE7.
@@ -159,7 +231,7 @@ The S7G2 linker script already defines `__rom_end`, `__data_load`, `__data_start
 
 The book is the goal, so every phase ends with its chapter, not only with working code.
 
-**Layout** (AdaSkills style, which Raja accepted for chapter-by-chapter checking):
+**Layout** (AdaSkills style, which Raja accepted for chapter-by-chapter checking; this is the default while the final decision is deferred, see [Deferred questions](#deferred-questions)):
 
 | Path | Contents |
 | --- | --- |
@@ -176,9 +248,23 @@ The book is the goal, so every phase ends with its chapter, not only with workin
 
 stm32disco does the same collection with `workflow.py codemd`, `workflow.py docs` and `pushdoc`, into `Prj/99_doc`. The S7G2 book uses the `Book/` layout instead, with the same markers and tools.
 
-**Chapter list for parity** with the stm32disco book (`Prj/99_doc/src/_quarto.yml`): hello/blinker, cli, logger, crc, library organization, button, analog, timers, datalogs, i2c (including light), setpoints (novram), SPI SD card, watchdog. Add chapters for the S7G2 setup, ThreadX and its Ada bindings, memory use (memuse/memcrc), and audio. Long-term chapters for NetX Duo and GUIX come after parity.
+**Chapter list for parity** with the stm32disco book (`Prj/99_doc/src/_quarto.yml`): hello/blinker, cli, logger, crc, library organization, button, analog, timers, datalogs, i2c (including light), setpoints (novram), SPI SD card, watchdog. Add chapters for the S7G2 setup, ThreadX and its thin and thick Ada bindings, Ada tasking and protected objects on ThreadX, memory use (memuse/memcrc), and audio. Long-term chapters for NetX Duo and GUIX come after parity.
 
-Chapters should explain the S7G2 differences a reader meets: PFS pin setup, module stop, ICU routing, ThreadX threads instead of Ada tasks, and data flash.
+Chapters should explain the S7G2 differences a reader meets: PFS pin setup, module stop, ICU routing, how ThreadX underlies Ada concurrency, and data flash.
+
+### Where chapters switch to Ada tasks
+
+| Phases | Chapters | Concurrency model |
+| --- | --- | --- |
+| 0–1 | S7G2 setup; book outline | Bare `light-cortex-m4f`, no ThreadX |
+| 2 | ThreadX and its thin Ada bindings | Stage 1, showing the C-level interface briefly |
+| 2a, 3, 4 | Thick Ada binding; Blinker; CLI | Stage 2 thick binding, as the teaching example of calling an RTOS from Ada |
+| 4a | Ada tasking and protected objects on ThreadX | Stage 3 introduction |
+| 5–15, NetX Duo, GUIX | Logger and every later chapter | Real Ada tasks, protected objects, `delay` and `Ada.Real_Time`, as close as possible to the stm32disco sources |
+
+**The switch is at phase 5, the Logger chapter**, because 03_logger is the first stm32disco project in the planned order that uses Ada tasks and protected objects. The phase 4a chapter comes immediately before it. Earlier chapters stay as introductions to ThreadX and can be rebuilt on the stage 3 runtime so they still use their bindings correctly.
+
+To keep later chapters able to use real Ada tasks, preserve the original stm32disco task and protected-object sources and keep portable toolkit specifications independent of ThreadX. If stage 3 is delayed, projects that do not need concurrency (such as CRC and memuse) may proceed, and concurrent projects may temporarily use the stage 2 binding behind toolkit bodies. Place the stage 3 chapter before the first chapter that switches. Any chapters written with stage 2 in the meantime are converted to Ada tasks, and their listings regenerated, before the parity milestone. Do not write permanent C implementations for those chapters.
 
 ## Phases and milestones
 
@@ -188,10 +274,12 @@ Each phase is done when its code builds, its acceptance test passes on the SK-S7
 | --- | --- | --- | --- | --- |
 | 0 | Board bring-up | existing blinky and hello | S7G2 setup: toolchain, container build, J-Link flash, first program | blinky and hello run on the board; LED order and polarity recorded; hello text received from SCI3 |
 | 1 | Book skeleton; `make flash` wrapper | none | Book outline and build instructions | `Book/src` renders; one chapter renders alone; `make flash` builds in the container and flashes from the Mac |
-| 2 | ThreadX bring-up and Ada bindings | runtime for all later projects | ThreadX and its Ada bindings | Two threads alternate LEDs; a queue passes messages; a timer fires; tick count advances |
+| 2 | ThreadX bring-up and stage 1 thin Ada bindings | runtime for all later projects | ThreadX and its thin Ada bindings | Two threads alternate LEDs; a queue passes messages; a timer fires; tick count advances |
+| 2a | Stage 2: thick Ada binding for threads, mutexes, semaphores, queues, event flags and timers | runtime for phases 3–4 | Thick Ada binding for ThreadX | Typed queue, mutex, semaphore, event flags and timer tests pass; timeouts are reported correctly |
 | 3 | 01_blinker | 01_blinker | Blinker | Onboard LEDs and an external LED blink, including Morse |
 | 4 | 02_cli on SCI3, interrupt receive through the ICU | 02_cli | CLI | Commands typed on the console are answered; random command works with the software generator |
-| 5 | 03_logger: log task, CLI task, RTC | 03_logger | Logger | Timestamped logs; date and time set and read back |
+| 4a | Stage 3: light-tasking Jorvik runtime on ThreadX | runtime for phases 5–15 | Ada tasking and protected objects on ThreadX | Stage 3 exit tests pass on the board |
+| 5 | 03_logger: log task, CLI task, RTC; switch to Ada tasks | 03_logger | Logger | Timestamped logs; date and time set and read back |
 | 6 | 04_crc and 04a_crc with the S7G2 CRC unit; memuse and memcrc | 04_crc, 04a_crc | CRC; memory use | CRC of known data is stable across runs; memuse rows match `arm-eabi-objdump -h` and `size -A` |
 | 7 | 05_button | 05_button | Button | User switch and external button change the LED as in stm32disco |
 | 8 | 06_pot, ADC12 | 06_pot | Analog | Potentiometer readings follow the knob; temperature reads plausibly |
@@ -202,7 +290,7 @@ Each phase is done when its code builds, its acceptance test passes on the SK-S7
 | 13 | 12_novram in data flash | 12_novram | Setpoints | Values survive reset; corrupt record detected; first boot detected by blank check |
 | 14 | 13_watchdog, optional WDT reset | 13_watchdog | Watchdog | Software watchdog fires when the task stops; optional WDT reset works |
 | 15 | 14_audio on DAC12 with DMAC | 14_audio | Audio | A tonelib song plays on J16 |
-| Parity | Whole book | all | Full S7G2 edition | All chapters render together; all projects build |
+| Parity | Whole book | all | Full S7G2 edition | All chapters render together; all projects build; Logger and later chapters use Ada tasks |
 
 **Parity** means every stm32disco project and chapter has an S7G2 version in the book.
 
@@ -214,7 +302,7 @@ These start only after the S7G2 book reaches parity with the stm32disco book. Th
 
 - **Hardware:** SK-S7G2 Ethernet PHY is a Micrel KSZ8081, RJ-45 J11 (SK p.7). S7G2 has two ETHERC channels with EDMAC DMA; the PHY connects over RMII on this board's pin table (SK Table 5).
 - **Software:** Eclipse ThreadX NetX Duo is MIT licensed. Its repository has the stack and a RAM driver, but no Renesas Ethernet driver. The Synergy Ethernet driver and NetX Duo port are in SSP. Outside SSP, the driver has to be written or taken from SSP sources, which means checking the SSP license terms for reuse.
-- **Ada approach:** thin Ada bindings to NetX Duo, the same style as the ThreadX bindings. Recommended over reimplementing TCP/IP in Ada.
+- **Ada approach:** Ada bindings to NetX Duo, underneath the Ada application tasks. Recommended over reimplementing TCP/IP in Ada.
 - **Risks:** writing the ETHERC/EDMAC driver and PHY setup; buffer memory; interrupt routing through the ICU.
 - **Pin conflicts:** Ethernet uses P403–P406, which are also SSI0 group A pins (SSISCK0_A, SSIWS0_A, SSITXD0_A, SSIRXD0_A). Audio in this plan uses DAC12, so this matters only if an external I2S DAC is added.
 
@@ -222,7 +310,7 @@ These start only after the S7G2 book reaches parity with the stm32disco book. Th
 
 - **Hardware:** 2.4 inch 240×320 LCD with ILI9341V, default 4-wire 8-bit serial mode, connected to the S7G2 display interface (GLCDC) (SK p.6, 17). GLCDC has two graphics planes (HW §58). The 2D Drawing Engine (DRW) accelerates drawing (HW §56). Touch is a Semtech SX8656 resistive controller on IIC (SK p.7).
 - **Software:** Eclipse ThreadX GUIX is MIT licensed and has a Cortex-M4 GNU port. The GUIX repository's Renesas display drivers are Win32 simulation drivers; the hardware GLCDC/DRW driver is in SSP. Outside SSP it has to be written.
-- **Ada approach:** thin Ada bindings to GUIX. Recommended over porting GUIX to Ada. GUIX Studio, the Windows design tool, is optional.
+- **Ada approach:** Ada bindings to GUIX, underneath the Ada application tasks. Recommended over porting GUIX to Ada. GUIX Studio, the Windows design tool, is optional.
 - **Risks:** GLCDC and DRW drivers, frame-buffer memory, touch over IIC2.
 - **Pin conflicts:** the LCD uses P100–P103, which are the PMODA SPI pins used by 11_sdcard. Touch uses IIC2 on P511/P512, the bus used by 09_i2c and 10_light. LCD data pins overlap some Arduino header pins. Running the LCD means giving up PMODA SPI, or moving the SD card to PMODB.
 
@@ -275,7 +363,7 @@ CI must save build outputs as artifacts, including on failure. Workflow changes 
 
 ## Risks and open questions
 
-1. **ICU routing with ThreadX.** Peripheral interrupts must be routed through IELSR registers to NVIC inputs, and handlers must follow the ThreadX interrupt entry and exit convention. Decide whether handlers are written in C with the ThreadX macros or in Ada.
+1. **ICU routing with ThreadX.** Peripheral interrupts must be routed through IELSR registers to NVIC inputs. Handlers are written in Ada; any wrapper needed for ThreadX is minimal glue. See [stage 3 risks](#effort-gates-and-risks-of-stage-3).
 2. **Startup ownership.** ThreadX low-level initialization and the repo startup both touch SysTick and the vector table. They must be merged so the S7G2 option bytes and startup stay in charge.
 3. **TRNG.** SCE7 is documented as usable only with the SSP crypto library. The plan uses a software generator.
 4. **J-Link on the Mac.** Device name `R7FS7G27H` is confirmed by SEGGER. Flashing and the gdb connection through `host.docker.internal` are not yet tried on Raja's Mac.
@@ -284,12 +372,15 @@ CI must save build outputs as artifacts, including on failure. Workflow changes 
 7. **Flash driver.** FACI register bindings are missing from the SVD.
 8. **Shared code.** Whether the portable toolkit becomes one crate shared with stm32disco is still open.
 
-Questions for Raja:
+### Deferred questions
 
-1. Is ThreadX with thin Ada bindings, and no Ada tasking, the direction to take?
-2. Is data flash the right place for novram?
-3. Should the S7G2 book use the `Book/src` + `Book/.codemd` layout?
-4. Which console connection will you use: RS-232 on J7, or 3.3 V TTL?
+Raja has decided to use ThreadX with Ada as the primary language, progressing to Ada tasking and protected objects as described in [RTOS choice](#rtos-choice). The remaining questions will be addressed in the course of time. They are deferred and do not block the work; until they are decided, use these defaults:
+
+| Deferred question | When it is needed | Current default |
+| --- | --- | --- |
+| Is data flash the right place for novram? | Phase 13, novram | Use data flash at 0x40100000, with the blank-check command to detect a first boot. |
+| Should the S7G2 book use the `Book/src` + `Book/.codemd` layout? | Phase 1, book skeleton | Use `Book/src` for chapters and `Book/.codemd` for listings, with projects in `Prj/NN_name/`. |
+| Which console connection: RS-232 on J7, or 3.3 V TTL? | Phase 0, hello; phase 4, CLI | SCI3 as RS-232 on J7, with J8 and J9 in their default positions. |
 
 ## Sources
 
@@ -299,6 +390,8 @@ Questions for Raja:
 - [Eclipse ThreadX NetX Duo](https://github.com/eclipse-threadx/netxduo)
 - [Eclipse ThreadX GUIX](https://github.com/eclipse-threadx/guix)
 - [Renesas SSP components](https://www.renesas.com/en/products/microcontrollers-microprocessors/renesas-synergy-platform-mcus/ssp-components)
+- [AdaCore bb-runtimes](https://github.com/AdaCore/bb-runtimes/tree/854b50ec30e7abb1874e56e0a1c5b32b76d40137), [runtime source lists](https://github.com/AdaCore/bb-runtimes/blob/854b50ec30e7abb1874e56e0a1c5b32b76d40137/support/rts_sources/sources.py), [Cortex-M support](https://github.com/AdaCore/bb-runtimes/blob/854b50ec30e7abb1874e56e0a1c5b32b76d40137/arm/cortexm.py); unit details from the `light-tasking-stm32f4` and `embedded-stm32f4` sources installed with GNAT Arm ELF 16.1.0
+- ThreadX [`_tx_thread_context_save`](https://github.com/eclipse-threadx/threadx/blob/b2868c3d2849aab95d04cedcf8885d3f81798c86/ports/cortex_m4/gnu/src/tx_thread_context_save.S), [`_tx_thread_context_restore`](https://github.com/eclipse-threadx/threadx/blob/b2868c3d2849aab95d04cedcf8885d3f81798c86/ports/cortex_m4/gnu/src/tx_thread_context_restore.S), [`tx_port.h`](https://github.com/eclipse-threadx/threadx/blob/b2868c3d2849aab95d04cedcf8885d3f81798c86/ports/cortex_m4/gnu/inc/tx_port.h), [mutex creation](https://github.com/eclipse-threadx/threadx/blob/b2868c3d2849aab95d04cedcf8885d3f81798c86/common/src/tx_mutex_create.c), [priority change](https://github.com/eclipse-threadx/threadx/blob/b2868c3d2849aab95d04cedcf8885d3f81798c86/common/src/tx_thread_priority_change.c)
 - [Zephyr supported boards](https://docs.zephyrproject.org/latest/boards/index.html)
 - [Ada on Zephyr, AdaCore](https://www.adacore.com/blog/ada-on-zephyr-how-the-alire-skill-wires-it-together)
 - [Light-tasking Ada runtime for Zephyr](https://gitlab.com/close-hauled/light-tasking-zephyr)
